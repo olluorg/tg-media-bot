@@ -54,6 +54,8 @@ pub struct SavedJob {
     pub audio_lang: Option<AudioLang>,
     pub status_msg: Option<i64>,
     pub user_msg_id: Option<i64>,
+    #[serde(default)]
+    pub bot_audio: bool,
     pub created_at: u64,
 }
 
@@ -124,6 +126,13 @@ fn init_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
              minimal INTEGER NOT NULL DEFAULT 0,
              topic INTEGER,
              active INTEGER NOT NULL DEFAULT 0
+         );
+
+         CREATE TABLE IF NOT EXISTS bot_audio_grants (
+             chat_id INTEGER NOT NULL,
+             bot_id INTEGER NOT NULL,
+             admin_id INTEGER NOT NULL,
+             PRIMARY KEY (chat_id, bot_id)
          );
 
          CREATE TABLE IF NOT EXISTS user_quality (
@@ -233,6 +242,7 @@ fn init_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
     let _ = conn.execute("ALTER TABLE user_premium ADD COLUMN warned_at INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE user_premium ADD COLUMN expired_notified_at INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE saved_jobs ADD COLUMN audio_lang TEXT", []);
+    let _ = conn.execute("ALTER TABLE saved_jobs ADD COLUMN bot_audio INTEGER NOT NULL DEFAULT 0", []);
 
     let _ = conn.execute(
         "INSERT OR IGNORE INTO promocodes (code, duration_days, max_uses, used_count, created_at)
@@ -765,11 +775,41 @@ impl Store {
         count1 + count2
     }
 
+    pub fn allow_bot_audio(&self, chat_id: i64, bot_id: i64, admin_id: i64) -> rusqlite::Result<()> {
+        self.conn.lock().expect("SQLite lock poisoned").execute(
+            "INSERT INTO bot_audio_grants (chat_id, bot_id, admin_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT(chat_id, bot_id) DO UPDATE SET admin_id = excluded.admin_id",
+            params![chat_id, bot_id, admin_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_bot_audio(&self, chat_id: i64, bot_id: i64) -> rusqlite::Result<bool> {
+        let deleted = self
+            .conn
+            .lock()
+            .expect("SQLite lock poisoned")
+            .execute("DELETE FROM bot_audio_grants WHERE chat_id = ?1 AND bot_id = ?2", params![chat_id, bot_id])?;
+        Ok(deleted != 0)
+    }
+
+    pub fn bot_audio_admin(&self, chat_id: i64, bot_id: i64) -> rusqlite::Result<Option<i64>> {
+        self.conn
+            .lock()
+            .expect("SQLite lock poisoned")
+            .query_row(
+                "SELECT admin_id FROM bot_audio_grants WHERE chat_id = ?1 AND bot_id = ?2",
+                params![chat_id, bot_id],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     pub fn save_active_job(&self, job: SavedJob) {
         let Ok(conn) = self.conn.lock() else { return };
         let _ = conn.execute(
-            "INSERT INTO saved_jobs (id, user_id, chat_id, thread_id, url, quality, lang, audio_lang, status_msg, user_msg_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO saved_jobs (id, user_id, chat_id, thread_id, url, quality, lang, audio_lang, status_msg, user_msg_id, created_at, bot_audio)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                  status_msg = excluded.status_msg",
             params![
@@ -784,6 +824,7 @@ impl Store {
                 job.status_msg,
                 job.user_msg_id,
                 job.created_at as i64,
+                job.bot_audio,
             ],
         );
     }
@@ -802,7 +843,7 @@ impl Store {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
         let mut list = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, user_id, chat_id, thread_id, url, quality, lang, audio_lang, status_msg, user_msg_id, created_at FROM saved_jobs",
+            "SELECT id, user_id, chat_id, thread_id, url, quality, lang, audio_lang, status_msg, user_msg_id, created_at, bot_audio FROM saved_jobs",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
                 let lang_str: String = r.get(6)?;
@@ -822,6 +863,7 @@ impl Store {
                     status_msg: r.get(8)?,
                     user_msg_id: r.get(9)?,
                     created_at: cr.max(0) as u64,
+                    bot_audio: r.get(11)?,
                 })
             }) {
                 for item in rows.flatten() {
@@ -1508,6 +1550,17 @@ mod tests {
     }
 
     #[test]
+    fn bot_audio_grants_are_scoped_to_chat_and_sender() {
+        let store = Store::in_memory();
+        store.allow_bot_audio(-100, 11, 42).unwrap();
+        assert_eq!(store.bot_audio_admin(-100, 11).unwrap(), Some(42));
+        assert_eq!(store.bot_audio_admin(-101, 11).unwrap(), None);
+        assert_eq!(store.bot_audio_admin(-100, 12).unwrap(), None);
+        assert!(store.revoke_bot_audio(-100, 11).unwrap());
+        assert_eq!(store.bot_audio_admin(-100, 11).unwrap(), None);
+    }
+
+    #[test]
     fn saved_jobs_lifecycle() {
         let dir = temp_dir("saved-jobs");
         let store = Store::load(&dir);
@@ -1523,6 +1576,7 @@ mod tests {
             status_msg: Some(300),
             user_msg_id: Some(400),
             created_at: 1000,
+            bot_audio: true,
         };
         store.save_active_job(job);
         store.update_active_job_status_msg("job123", 305);
@@ -1533,6 +1587,7 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].id, "job123");
         assert_eq!(jobs[0].status_msg, Some(305));
+        assert!(jobs[0].bot_audio);
 
         // After take_active_jobs, store has no active jobs
         assert!(reloaded.take_active_jobs().is_empty());

@@ -237,6 +237,7 @@ pub struct Media<'a> {
     pub chat_id: i64,
     pub thread_id: Option<i64>,
     pub source: Source<'a>,
+    pub reply_to: Option<i64>,
     pub file_name: &'a str,
     pub caption: Option<&'a str>,
     pub duration: Option<u32>,
@@ -618,6 +619,9 @@ impl Bot {
     /// the main file leave the process, for upload progress.
     pub async fn send_media(&self, m: &Media<'_>, sent: Option<Arc<AtomicU64>>) -> Result<Message, TgError> {
         let mut form = Form::new().text("chat_id", m.chat_id.to_string());
+        if let Some(message_id) = m.reply_to {
+            form = form.text("reply_parameters", json!({"message_id": message_id}).to_string());
+        }
         if let Some(t) = m.thread_id {
             form = form.text("message_thread_id", t.to_string());
         }

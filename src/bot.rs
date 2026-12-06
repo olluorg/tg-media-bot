@@ -1025,6 +1025,7 @@ async fn send_backup(app: &Arc<App>, admin_user_id: i64, origin_chat_id: i64, or
         chat_id: admin_user_id, // ALWAYS send to admin's private chat!
         thread_id: None,
         source: Source::Upload(&backup_path),
+        reply_to: None,
         file_name: &file_name,
         caption: Some("💾 <b>Резервная копия базы данных</b> (SQLite: <code>bot.db</code>)"),
         duration: None,
@@ -1558,9 +1559,51 @@ async fn handle_successful_payment(
     }
 }
 
+async fn handle_bot_audio(app: &Arc<App>, msg: &Message, sender: i64) {
+    if !msg.chat.is_group() {
+        return;
+    }
+    let Some((command, args)) = msg.text.as_deref().and_then(|text| parse_command(text, &app.bot.username)) else {
+        return;
+    };
+    if command != "sleepaudio" {
+        return;
+    }
+    let Ok(Some(admin)) = app.store.bot_audio_admin(msg.chat.id, sender) else { return };
+    if !app.is_admin(admin) {
+        return;
+    }
+    let Some((key, url)) = args.split_once(' ') else { return };
+    let Some((topic, video)) = key.split_once(':') else { return };
+    if topic.is_empty()
+        || !crate::cachekey::is_youtube_id(video)
+        || url.strip_prefix("https://www.youtube.com/watch?v=") != Some(video)
+    {
+        return;
+    }
+    let req = crate::app::Request {
+        chat_id: msg.chat.id,
+        thread_id: msg.thread(),
+        user_id: admin,
+        url: url.into(),
+        quality: Quality::Audio,
+        lang: app.lang_for(msg.chat.id, None),
+        audio_lang: None,
+        status_msg: None,
+        user_msg_id: Some(msg.message_id),
+    };
+    if let Err(Refusal::InvalidUrl | Refusal::PrivateUrl) = app.enqueue_bot_audio(req) {
+        let _ = app
+            .bot
+            .send_message(msg.chat.id, msg.thread(), "sleepaudio error: invalid URL", None, Some(msg.message_id))
+            .await;
+    }
+}
+
 async fn handle_message(app: &Arc<App>, msg: Message) {
     let Some(user) = msg.from.clone() else { return };
     if user.is_bot {
+        handle_bot_audio(app, &msg, user.id).await;
         return;
     }
     app.stats.record_user(user.id, user.username.as_deref(), user.first_name.as_deref());
@@ -1578,6 +1621,36 @@ async fn handle_message(app: &Arc<App>, msg: Message) {
     let command = parse_command(&text, &app.bot.username);
     if text.starts_with('/') && command.is_none() {
         return; // a command for some other bot in the group
+    }
+    if let Some((action, args)) = &command {
+        if action == "allowbotaudio" || action == "revokebotaudio" {
+            if app.is_admin(user.id) && msg.chat.is_group() {
+                let reply = match args.parse::<i64>() {
+                    Ok(bot_id) if bot_id > 0 && bot_id != app.bot.id => {
+                        let outcome = if action == "allowbotaudio" {
+                            app.store
+                                .allow_bot_audio(ctx.chat, bot_id, user.id)
+                                .map(|_| "Боту разрешены аудиозагрузки в этой группе.")
+                        } else {
+                            app.store.revoke_bot_audio(ctx.chat, bot_id).map(|deleted| {
+                                if deleted {
+                                    "Разрешение отозвано."
+                                } else {
+                                    "У бота нет разрешения в этой группе."
+                                }
+                            })
+                        };
+                        outcome.unwrap_or_else(|error| {
+                            log::error!("could not update bot audio access: {error}");
+                            "Не удалось изменить доступ."
+                        })
+                    }
+                    _ => "Укажите числовой ID бота: /allowbotaudio ID или /revokebotaudio ID.",
+                };
+                app.say(ctx.chat, ctx.thread, reply, None).await;
+            }
+            return;
+        }
     }
     let is_topic_cmd = command.as_ref().is_some_and(|(c, _)| c == "topic");
 

@@ -46,6 +46,7 @@ pub struct Job {
     pub lang: Lang,
     pub audio_lang: Option<AudioLang>,
     pub minimal: bool,
+    pub bot_audio: bool,
     /// Message id of the user's request, to delete once the artifact is delivered.
     pub user_msg_id: Option<i64>,
     /// Video identity from the link alone (`youtube:<id>` or `url:<url>`).
@@ -649,6 +650,14 @@ impl App {
 
     /// Validate and queue a download.
     pub fn enqueue(self: &Arc<Self>, req: Request) -> Result<Arc<Job>, Refusal> {
+        self.enqueue_request(req, false)
+    }
+
+    pub fn enqueue_bot_audio(self: &Arc<Self>, req: Request) -> Result<Arc<Job>, Refusal> {
+        self.enqueue_request(req, true)
+    }
+
+    fn enqueue_request(self: &Arc<Self>, req: Request, bot_audio: bool) -> Result<Arc<Job>, Refusal> {
         if !util::is_valid_url(&req.url) {
             return Err(Refusal::InvalidUrl);
         }
@@ -692,6 +701,7 @@ impl App {
             lang: req.lang,
             audio_lang: req.audio_lang,
             minimal,
+            bot_audio,
             user_msg_id: req.user_msg_id,
             video_key: video_key.clone(),
             key,
@@ -724,6 +734,7 @@ impl App {
             status_msg,
             user_msg_id: req.user_msg_id,
             created_at: crate::state::now_secs(),
+            bot_audio,
         });
         jobs.insert(id.clone(), Entry { job: job.clone(), abort: None, status_msg });
         let handle = tokio::spawn(run_job(self.clone(), job.clone()));
@@ -812,7 +823,7 @@ impl App {
             let has_room = self.user_room(saved.user_id) > 0;
             let quality = Quality::parse(&saved.quality).unwrap_or(Quality::Max);
 
-            if is_expired || !has_room {
+            if is_expired || !has_room || (saved.bot_audio && !self.is_admin(saved.user_id)) {
                 log::info!("dropping interrupted job {}: expired={is_expired}, has_room={has_room}", saved.id);
                 dropped += 1;
                 if let Some(msg_id) = saved.status_msg {
@@ -838,7 +849,7 @@ impl App {
                 user_msg_id: saved.user_msg_id,
             };
 
-            match self.enqueue(req) {
+            match self.enqueue_request(req, saved.bot_audio) {
                 Ok(_) => {
                     resumed += 1;
                 }
@@ -1145,6 +1156,9 @@ impl App {
             "audio" => MediaKind::Audio,
             _ => MediaKind::Document,
         };
+        if job.bot_audio && kind != MediaKind::Audio {
+            return false;
+        }
         let credit =
             (!self.bot.username.is_empty()).then(|| fill(job.lang.t().caption_credit, &[("bot", &self.bot.username)]));
         let caption = (!job.minimal).then(|| build_caption(&entry.title, &job.url, credit.as_deref()));
@@ -1166,6 +1180,7 @@ impl App {
             chat_id: job.chat_id,
             thread_id: job.thread_id,
             source: Source::FileId(&entry.file_id),
+            reply_to: job.user_msg_id.filter(|_| job.bot_audio),
             file_name: "",
             caption: caption.as_deref(),
             duration: (entry.duration > 0).then_some(entry.duration),
@@ -1209,6 +1224,7 @@ impl App {
             chat_id: job.chat_id,
             thread_id: job.thread_id,
             source,
+            reply_to: job.user_msg_id.filter(|_| job.bot_audio),
             file_name: &ready.file_name,
             caption: caption.as_deref(),
             duration: (ready.duration > 0).then_some(ready.duration),
@@ -1223,7 +1239,7 @@ impl App {
         match self.send_with_retry(&media, &job.sent).await {
             // Telegram refused it as a video/audio (odd codec, bad metadata):
             // a plain document almost always goes through.
-            Err(e) if media.kind != MediaKind::Document && e.code() == Some(400) => {
+            Err(e) if !job.bot_audio && media.kind != MediaKind::Document && e.code() == Some(400) => {
                 log::warn!("sending as {:?} failed ({e}); retrying as a document", media.kind);
                 media.kind = MediaKind::Document;
                 self.send_with_retry(&media, &job.sent).await
@@ -1320,6 +1336,9 @@ impl App {
                     if ready.size > self.cfg.upload_limit_bytes() {
                         return Err(JobError::TooBigToSend(ready.size));
                     }
+                    if job.bot_audio && ready.kind != MediaKind::Audio {
+                        return Err(JobError::Dl(DlError::Internal("expected an audio file".into())));
+                    }
                     let _up_slot = self
                         .upload_slots
                         .acquire()
@@ -1401,7 +1420,7 @@ async fn run_job(app: Arc<App>, job: Arc<Job>) {
 
     // 3. Now the job is live: give it a status message.
     let mut status_msg = app.status_msg(&job.id);
-    if status_msg.is_none() && !job.minimal {
+    if status_msg.is_none() && !job.minimal && !job.bot_audio {
         let markup = download_status_markup(&job);
         status_msg = app.deliver_status(&job, Some(markup)).await;
         if let Some(id) = status_msg {
@@ -1509,7 +1528,9 @@ async fn run_job(app: Arc<App>, job: Arc<Job>) {
                 }
                 _ => false,
             };
-            let markup = if is_size_error && job.quality.kind() == Kind::Video {
+            let markup = if job.bot_audio {
+                None
+            } else if is_size_error && job.quality.kind() == Kind::Video {
                 let token = app.stash_urls(job.user_id, vec![job.url.clone()], job.user_msg_id);
                 lower_quality_keyboard(job.lang.t(), &token, job.quality, app.cfg.max_height)
             } else if !is_size_error && transient {
@@ -1523,7 +1544,12 @@ async fn run_job(app: Arc<App>, job: Arc<Job>) {
             if let Some(msg) = to_delete {
                 let _ = app.bot.delete_message(job.chat_id, msg).await;
             }
-            let text = error_text(job.lang.t(), &app.cfg, &err, &job.url);
+            let text = if job.bot_audio {
+                let prefix = if transient { "sleepaudio retry" } else { "sleepaudio error" };
+                format!("{prefix}: {error_reason}")
+            } else {
+                error_text(job.lang.t(), &app.cfg, &err, &job.url)
+            };
             let reply_to = if job.chat_id < 0 { job.user_msg_id } else { None };
             app.deliver(&job, None, &text, markup, reply_to).await;
         }
@@ -1588,6 +1614,7 @@ mod tests {
             lang: Lang::En,
             audio_lang: None,
             minimal: false,
+            bot_audio: false,
             user_msg_id: None,
             key: request_key_with_lang(&video_key, quality, None),
             video_key,
